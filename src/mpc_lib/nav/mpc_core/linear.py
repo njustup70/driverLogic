@@ -1,94 +1,78 @@
 import numpy as np
+import matplotlib.pyplot as plt
 from scipy.interpolate import CubicSpline
 from typing import Optional, Tuple, List
-
+from typing import Union,Type
 class SplinePlanner:
-    def __init__(self):
+    def __init__(self,method: Type = CubicSpline):
+        """
+        极简样条规划器：仅根据控制点生成平滑路径。
+        """
         self.x_path = np.array([])
         self.y_path = np.array([])
         self.yaw_path = np.array([])
         self.yaw_path_unwrapped = np.array([])
         self.t_samples = np.array([])
-        # 真实弧长数组，对应每个采样点沿曲线的累计弧长
         self.s_samples = np.array([])
-
-    def find_nearest_point(self, x: float, y: float) -> Tuple[int, np.ndarray,float]:
-        """Find the nearest sampled path point to the query position.
-
-        Returns:
-            (index, [x,y,yaw], distance)
-        """
+        self.method=method
+    def find_nearest_point(self, x: float, y: float) -> Tuple[int, np.ndarray, float]:
         if len(self.x_path) == 0:
-            raise ValueError("Path is empty. Call generate_path() first.")
+            raise ValueError("路径为空。")
 
         dx = self.x_path - x
         dy = self.y_path - y
-        dist_sq = dx * dx + dy * dy
-
+        dist_sq = dx**2 + dy**2
         idx = int(np.argmin(dist_sq))
-        distance = float(np.sqrt(dist_sq[idx]))
-
+        
         return (
             idx,
-            np.array([float(self.x_path[idx]), float(self.y_path[idx]), float(self.yaw_path[idx])]),
-            distance
-        )   
+            np.array([self.x_path[idx], self.y_path[idx], self.yaw_path[idx]]),
+            float(np.sqrt(dist_sq[idx]))
+        )
+
     def generate_path(
         self, 
-        x_pts, 
-        y_pts, 
-        start_yaw: Optional[float] = None, 
-        end_yaw: Optional[float] = None, 
-        step_cm: float = 5.0  # 新增参数：固定间距（单位：厘米）
+        x_pts: Union[list, np.ndarray], 
+        y_pts: Union[list, np.ndarray], 
+        step_cm: float = 5.0
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """
+        输入控制点，直接生成固定间距的平滑路径。
+        """
+        x_pts = np.atleast_1d(x_pts)
+        y_pts = np.atleast_1d(y_pts)
         
-        x_pts = np.array(x_pts)
-        y_pts = np.array(y_pts)
+        # 1. 计算参数 t (基于弦长的参数化)
+        # 这是样条拟合的标准做法，t 代表沿控制点的累积直线距离
+        ds = np.sqrt(np.hstack(([0], np.diff(x_pts)**2 + np.diff(y_pts)**2)))
+        t_pts = np.cumsum(ds)
         
-        # 1. 计算参数 t (累计弦长)
-        ds = np.sqrt(np.diff(x_pts)**2 + np.diff(y_pts)**2)
-        t_pts = np.concatenate(([0], np.cumsum(ds)))
-        
-        # 2. 确定边界条件 (保持原有逻辑)
-        bc_x, bc_y = 'not-a-knot', 'not-a-knot'
-        v_scale = ds[0] if len(ds) > 0 else 1.0 
+        # 2. 拟合样条 
+        # 默认不传 bc_type，CubicSpline 默认使用 'not-a-knot'
+        # 这是一种不需要用户提供额外物理边界（如航向角、曲率）的通用平滑方式
+        cs_x = self.method(t_pts, x_pts)
+        cs_y = self.method(t_pts, y_pts)
 
-        if start_yaw is not None and end_yaw is not None:
-            v_start = (v_scale * np.cos(start_yaw), v_scale * np.sin(start_yaw))
-            v_end = (v_scale * np.cos(end_yaw), v_scale * np.sin(end_yaw))
-            bc_x = ((1, v_start[0]), (1, v_end[0]))
-            bc_y = ((1, v_start[1]), (1, v_end[1]))
-        elif start_yaw is not None:
-            v_start = (v_scale * np.cos(start_yaw), v_scale * np.sin(start_yaw))
-            bc_x = ((1, v_start[0]), (2, 0.0))
-            bc_y = ((1, v_start[1]), (2, 0.0))
+        # 3. 均匀采样
+        total_length = t_pts[-1]
+        step_m = step_cm / 100.0
+        num_samples = max(2, int(np.ceil(total_length / step_m)) + 1)
         
-        # 3. 拟合样条
-        cs_x = CubicSpline(t_pts, x_pts, bc_type=bc_x) # type: ignore
-        cs_y = CubicSpline(t_pts, y_pts, bc_type=bc_y) # type: ignore
-
-        # --- 核心修改部分：固定间距采样 ---
-        total_length = t_pts[-1]           # 路径总长度（米）
-        step_m = step_cm / 100.0           # 将厘米转换为米
-        
-        # 计算采样点数，确保覆盖终点
-        num_samples = int(np.floor(total_length / step_m)) + 1
-        # 使用 linspace 保证从 0 正好到终点，且间距几乎恒定为 step_m
         self.t_samples = np.linspace(0, total_length, num_samples)
         
-        # 4. 插值采样 
+        # 4. 生成路径点
         self.x_path = cs_x(self.t_samples)
         self.y_path = cs_y(self.t_samples)
         
-        # 5. 计算 Yaw 角
+        # 5. 计算航向角 (通过一阶导数)
         dx = cs_x(self.t_samples, 1)        
         dy = cs_y(self.t_samples, 1)
         self.yaw_path = np.arctan2(dy, dx)
         self.yaw_path_unwrapped = np.unwrap(self.yaw_path)
 
-        # 6. 计算各采样点的真实弧长（相邻采样点间欧氏距离累积）
-        ds_path = np.sqrt(np.diff(self.x_path)**2 + np.diff(self.y_path)**2)
-        self.s_samples = np.concatenate(([0.0], np.cumsum(ds_path)))
+        # 6. 计算实际弧长 s
+        dist_segments = np.sqrt(np.diff(self.x_path)**2 + np.diff(self.y_path)**2)
+        self.s_samples = np.concatenate(([0.0], np.cumsum(dist_segments)))
 
         return self.x_path, self.y_path, self.yaw_path
 
@@ -130,15 +114,33 @@ class SplinePlanner:
         # 将插值结果重新折叠回 (-π, π]
         yaw_ref = float(np.arctan2(np.sin(yaw_unwrapped), np.cos(yaw_unwrapped)))
         return np.array([x_ref, y_ref, yaw_ref])
+    def get_states_batch(self, s_queries: np.ndarray) -> np.ndarray:
+        """
+        一次性插值返回 N 个查询点的 (x, y, yaw)。
+        s_queries: 形状为 (N,) 的弧长数组
+        return: 形状为 (N, 3) 的矩阵 [[x, y, yaw], ...]
+        """
+        # 1. 限制范围 (Clip)，替代 if/else 判断
+        total_length = self.s_samples[-1]
+        s_clipped = np.clip(s_queries, 0.0, total_length)
 
+        # 2. 向量化线性插值 (一次性算出所有点的 x, y, unwrapped_yaw)
+        x_refs = np.interp(s_clipped, self.s_samples, self.x_path)
+        y_refs = np.interp(s_clipped, self.s_samples, self.y_path)
+        yaw_unwrapped = np.interp(s_clipped, self.s_samples, self.yaw_path_unwrapped)
+
+        # 3. 向量化角度归一化
+        # 相比于 sin/cos/arctan2，这个公式在处理数组时通常更快
+        yaw_refs = (yaw_unwrapped + np.pi) % (2 * np.pi) - np.pi
+
+        # 4. 堆叠成 (N, 3) 矩阵返回
+        return np.column_stack((x_refs, y_refs, yaw_refs))
     def plot(self):
         """简单的可视化函数"""
         if len(self.x_path) == 0:
             print("No path to plot.")
             return
         
-        import matplotlib.pyplot as plt
-
         plt.figure(figsize=(8, 8))
         plt.plot(self.x_path, self.y_path, 'b-', label="Spline Path")
         plt.quiver(self.x_path[::10], self.y_path[::10], 
@@ -149,16 +151,22 @@ class SplinePlanner:
         plt.legend()
         plt.show()
 
+# --- 调用示例 ---
 if __name__ == "__main__":
-    # 离线自检：不依赖 ROS、雷达、下位机。
     planner = SplinePlanner()
-    x, y, yaw = planner.generate_path(
-        [0.0, 1.0, 2.0],
-        [0.0, 0.5, 0.0],
-        start_yaw=0.0,
-        end_yaw=0.0,
-        step_cm=5.0,
+
+    # 情况 1: 指定起终点 Yaw (强制掉头)
+    print("Generating path with yaw constraints...")
+    x1, y1, yaw1 = planner.generate_path(
+        x_pts=[0, 2, 4], 
+        y_pts=[0, 1, 0], 
     )
-    print(f"points={len(x)} total_length={planner.get_total_length():.3f} m")
-    for s in (0.0, planner.get_total_length() * 0.5, planner.get_total_length()):
-        print(f"s={s:.3f} -> {planner.get_state_by_s(s)}")
+    planner.plot()
+
+    # 情况 2: 不指定 Yaw (自由平滑插值)
+    print("Generating free path...")
+    x2, y2, yaw2 = planner.generate_path(
+        x_pts=[0, 1, 1, 8], 
+        y_pts=[0, 2, 2.2, 5]
+    )
+    planner.plot()

@@ -20,7 +20,7 @@ x-common: &common
 
 services:
   zenoh_service:
-    image: elainasuki/rc2026:driverLogic
+    image: up70docker/rc2027:driverLogic
     container_name: zenoh_runtime
     restart: always
     <<: *common
@@ -37,7 +37,7 @@ services:
           exec ros2 run rmw_zenoh_cpp rmw_zenohd
         fi
   driverLogic_service:
-    image: elainasuki/rc2026:driverLogic
+    image: up70docker/rc2027:driverLogic
     container_name: driverLogic_runtime
     restart: always
     <<: *common
@@ -70,7 +70,7 @@ services:
     #     trap 'kill "$$camera_pid" "$$mainlogic_pid" 2>/dev/null || true' INT TERM EXIT
     #     wait -n "$$camera_pid" "$$mainlogic_pid"
   opencv_service:
-    image: elainasuki/rc2026:yolo-ros
+    image: up70docker/rc2027:yolo-ros
     container_name: opencv_runtime
     restart: always
     <<: *common
