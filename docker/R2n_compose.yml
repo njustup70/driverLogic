@@ -8,6 +8,9 @@ x-common-env: &common_env
   TERM: xterm-256color
   RMW_IMPLEMENTATION: rmw_zenoh_cpp
   ROS_LOCALHOST_ONLY: 1
+  # 新旧镜像 Zenoh/SHM 版本不一致，底盘测试链路统一走 CDR 网络传输。
+  ZENOH_CONFIG_OVERRIDE: 'transport/shared_memory/enabled=false'
+  ZENOH_SHM_ALLOC_SIZE: 8388608
 
 x-common: &common
   tty: true
@@ -22,7 +25,7 @@ services:
   zenoh_service:
     image: up70docker/rc2027:driverLogic
     container_name: zenoh_runtime
-    restart: always
+    restart: "no"
     <<: *common
     entrypoint:
       - /bin/bash
@@ -36,11 +39,14 @@ services:
           echo '[zenoh] starting rmw_zenohd...'
           exec ros2 run rmw_zenoh_cpp rmw_zenohd
         fi
+
   driverLogic_service:
     image: up70docker/rc2027:driverLogic
     container_name: driverLogic_runtime
-    restart: always
+    restart: "no"
     <<: *common
+    group_add:
+      - "${DOCKER_GID:-999}"
     environment:
       <<: *common_env
       PYTHONPATH: /home/Elaina/ros2_ws/src:$$PYTHONPATH
@@ -50,32 +56,40 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
       - /dev:/dev
     working_dir: "/home/Elaina/ros2_ws"
-    entrypoint: ["/bin/bash", "-i", "-c", "source ~/.bashrc && ros2 launch rc_bringup R2n.launch.py"]
-  ros2yolo-service:
-    image: up70docker/rc2027:yolo-ros #cpu镜像
-    container_name: yolo_ros_runtime
-    restart: always
-    <<: *common
-    environment:
-      <<: *common_env
-    volumes:
-      - /tmp/.X11-unix:/tmp/.X11-unix
-      - ros2_opencv_volume:/home/Elaina/yolo
-      - /dev:/dev
-    working_dir: "/home/Elaina/yolo"
-    entrypoint: ["/bin/bash", "-i", "-c", "python3 /home/Elaina/yolo/spear/ros2_arucopnp_serial_node.py"]
+    entrypoint:
+      - /bin/bash
+      - -i
+      - -c
+      - |
+        source /opt/ros/humble/setup.bash
+        source /home/Elaina/ros2_ws/install/setup.bash
+        export ZENOH_CONFIG_OVERRIDE=transport/shared_memory/enabled=false
+        exec ros2 launch my_driver rs_airy.launch.py \
+          use_rviz:=false \
+          rslidar_prefix:=/home/Elaina/ros2_ws/install
+
   voxel_service:
-    image: up70docker/rc2027:voxel_slam_ros2
+    image: elainasuki/rc2026:voxel_slam_ros2
     container_name: voxel_slam_ros2_runtime
-    restart: always
+    restart: "no"
     <<: *common
     environment:
       <<: *common_env
     volumes:
       - /tmp/.X11-unix:/tmp/.X11-unix
       - voxel_ros2_volume:/home/Elaina/ros2_ws
-    working_dir: "/home/Elaina/slam/VoxelSlam"
-    entrypoint: ["/bin/bash", "-i", "-c", "source ~/ros2_ws/install/setup.bash && ros2 launch voxel_slam vxlm_airy.launch.py"]
+      - /home/up70/Voxel-SLAM:/home/up70/Voxel-SLAM
+    working_dir: "/home/up70/Voxel-SLAM"
+    entrypoint:
+      - /bin/bash
+      - -i
+      - -c
+      - |
+        source /opt/ros/humble/setup.bash
+        source /home/up70/Voxel-SLAM/install/setup.bash
+        export ZENOH_CONFIG_OVERRIDE=transport/shared_memory/enabled=false
+        exec ros2 launch voxel_slam vxlm_airy.launch.py
+
 volumes:
   ros2_opencv_volume:
     external: true
@@ -86,4 +100,3 @@ volumes:
   voxel_ros2_volume:
     external: true
     name: voxel_ros2_volume
-

@@ -7,6 +7,12 @@ import time
 from MainLogic.core.tf_manager import TFManagerInstance
 from MainLogic.link.ros_bridge_node import RosBridgeNodeInstance
 from typing import List
+
+# 串口功能码（协议单一真源）
+SERIAL_CODE_ODOM = 0xAA
+SERIAL_CODE_SICK = 0xB3
+SERIAL_CODE_SLAM_CORRECT = 0xB2
+
 _MEILIN_MAP_FRAME_LEN = 12
 
 def action_callback(data: bytes):

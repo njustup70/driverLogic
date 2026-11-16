@@ -48,7 +48,7 @@ class Navigation:
                  mpc_dt: float = 0.05,
                  mpc_horizon: int = 35,
                  v_max: float = 4.0,
-                 goal_tolerance: float = 0.15,
+                 goal_tolerance: float = 0.02,
                  rotate_tolerance: float = 0.05,
                  rotate_gain: float = 2.5,
                  rotate_max: float = 1.2) -> None:
@@ -159,8 +159,9 @@ class Navigation:
         # 起点**强制**可通行：车就在这儿，不管图上怎么说都必须从这儿出发。
         # 之前用 nearest_free 找 40 cm 内的空格，车停在围栏旁或被动态障碍
         # 的膨胀覆盖时，找不到空格就直接规划失败 —— 表现为"发了目标车不动"。
-        plan_cost[max(0, sj - 1):min(height, sj + 2),
-                  max(0, si - 1):min(width, si + 2)] = 0
+        r = 100
+        plan_cost[max(0, sj - r):min(height, sj + r),
+                  max(0, si - r):min(width, si + r)] = 0
         s = (si, sj)
 
         # 终点允许吸附：用户可能点到了围栏上

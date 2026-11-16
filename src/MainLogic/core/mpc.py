@@ -148,6 +148,14 @@ def get_mpc_follower() -> MPCPathFollower:
     return _MPC_INSTANCE
 
 
+def peek_mpc_follower() -> MPCPathFollower | None:
+    """返回已创建的跟随器；未创建时返回 None，不会触发构造。
+
+    供状态读取/诊断使用（stage0 不应该因为看一眼 phase 就编译 acados）。
+    """
+    return _MPC_INSTANCE
+
+
 class _LazyFollowerProxy:
     """ MPCPathFollowerInstance 惰性代理。
 
