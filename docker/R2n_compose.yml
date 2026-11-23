@@ -64,9 +64,51 @@ services:
         source /opt/ros/humble/setup.bash
         source /home/Elaina/ros2_ws/install/setup.bash
         export ZENOH_CONFIG_OVERRIDE=transport/shared_memory/enabled=false
-        exec ros2 launch my_driver rs_airy.launch.py \
-          use_rviz:=false \
-          rslidar_prefix:=/home/Elaina/ros2_ws/install
+        exec ros2 launch rc_bringup R2n.launch.py \
+          start_sidecars:=true \
+          start_sensors:=true \
+          start_hik:=false \
+          start_foxglove:=false \
+          start_rosbag:=false
+
+  vision_service:
+    # 该镜像只含运行环境，不含 vision_lib 代码；下面挂载仓库源码并在容器内构建
+    image: up70docker/rc2027:driverLogic-rgbd
+    container_name: vision_runtime
+    restart: "no"
+    platform: linux/amd64
+    <<: *common
+    environment:
+      <<: *common_env
+      ROS_DOMAIN_ID: "0"
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - /tmp/.X11-unix:/tmp/.X11-unix
+      - /dev:/dev
+      - ../src/vision_lib:/home/Elaina/ros2_ws/vision_lib:ro
+      - ../src/rgbd/models:/home/Elaina/ros2_ws/models:ro
+      - ../src/rgbd/configs:/home/Elaina/ros2_ws/configs:ro
+    working_dir: "/home/Elaina/ros2_ws"
+    entrypoint:
+      - /bin/bash
+      - -lc
+      - |
+        set -e
+        source /opt/ros/humble/setup.bash
+        rm -rf /tmp/vision-src /tmp/vision-build /tmp/vision-install
+        cp -a /home/Elaina/ros2_ws/vision_lib /tmp/vision-src
+        chmod -R u+rwX /tmp/vision-src
+        export PYTHONPATH=/tmp/vision-src:$$PYTHONPATH
+        colcon build \
+          --base-paths /tmp/vision-src \
+          --packages-up-to vision_depth \
+          --build-base /tmp/vision-build \
+          --install-base /tmp/vision-install
+        source /tmp/vision-install/setup.bash
+        exec ros2 launch vision_depth rgbd_side_viewer.launch.py \
+          transport:=inherit headless:=true
+    depends_on:
+      - zenoh_service
 
   voxel_service:
     image: elainasuki/rc2026:voxel_slam_ros2
