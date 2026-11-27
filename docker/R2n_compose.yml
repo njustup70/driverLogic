@@ -111,7 +111,7 @@ services:
       - zenoh_service
 
   voxel_service:
-    image: elainasuki/rc2026:voxel_slam_ros2
+    image: up70docker/rc2027:voxel-slam-ros2
     container_name: voxel_slam_ros2_runtime
     restart: "no"
     <<: *common
