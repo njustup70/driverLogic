@@ -46,7 +46,7 @@ DEFAULT_BAUDRATE = 921600
 DEFAULT_POSE_TIMEOUT_S = 10.0
 DEFAULT_LOG_INTERVAL_S = 2.0
 
-
+# 环境变量解析器
 def _env_float(name: str, default: float) -> float:
     raw = os.getenv(name)
     if raw is None or raw.strip() == "":
@@ -67,7 +67,7 @@ def _env_odom(name: str, default: Odom) -> Odom:
         raise ValueError(f"{name} 需要 'x,y,yaw' 三个数，实际: {raw!r}")
     return Odom(*(float(p) for p in parts))
 
-
+# 配置数据类
 @dataclass
 class ChassisConfig:
     """换车/换场地时需要调整的硬件与融合参数。"""
@@ -96,9 +96,9 @@ class ChassisConfig:
             sick_log_interval_s=_env_float("SICK_LOG_INTERVAL_S", DEFAULT_LOG_INTERVAL_S),
         )
 
-
+# 模式枚举
 class ChassisMode(str, Enum):
-    """会话模式。"""
+    """会话模式"""
 
     MONITOR = "monitor"    # 只收数据，不发控制
     DRY_RUN = "dry_run"    # 起 mpc_loop(False)，只发布控制量
@@ -107,7 +107,7 @@ class ChassisMode(str, Enum):
 
 @dataclass
 class ChassisSnapshot:
-    """底盘会话的只读快照，供诊断/上层查询。"""
+    """底盘会话的只读快照，供诊断/上层查询"""
 
     pose: Odom
     wheel: Odom
@@ -119,9 +119,9 @@ class ChassisSnapshot:
     following: bool
     control: tuple[float, float, float] | None
 
-
+# --------------- 核心部分 ---------------
 class ChassisMotion:
-    """底盘会话：启动数据链、管理 mpc_loop、提供动作 API。"""
+    """底盘会话：启动数据链、管理 mpc_loop、提供动作 API"""
 
     def __init__(self, config: ChassisConfig):
         self.config = config
@@ -141,8 +141,9 @@ class ChassisMotion:
     def control(self) -> tuple[float, float, float] | None:
         return self._control
 
+    # 启动引擎
     async def start(self, mode: ChassisMode) -> bool:
-        """启动会话；成功返回 True。重复调用相同 mode 幂等。"""
+        """启动会话；成功返回 True。重复调用相同 mode 幂等"""
         if self._started:
             if self.mode != mode:
                 raise RuntimeError(f"ChassisMotion 已以 {self.mode} 启动，不能切到 {mode}")
@@ -157,7 +158,7 @@ class ChassisMotion:
         gcb._ODOM_LOG_INTERVAL = self.config.odom_log_interval_s
         gcb._SICK_LOG_INTERVAL = self.config.sick_log_interval_s
 
-        # 统计真实 odom 帧：只 await baseLinkOdom 会在没有 odom 时立刻拿到静态位姿。
+        # 统计真实 odom 帧：只 await baseLinkOdom 会在没有 odom 时立刻拿到静态位姿
         self._odom_count = 0
         self._orig_odom = TFManagerInstance.odom
 
@@ -173,6 +174,7 @@ class ChassisMotion:
         )
         bridge.register_serial_sub(gcb.mcu_transmit_callback, gcb.SERIAL_CODE_ODOM)
         bridge.register_serial_sub(gcb.sick_callback, gcb.SERIAL_CODE_SICK)
+        bridge.register_serial_sub(gcb.serial_correct_callback, gcb.SERIAL_CODE_SLAM_CORRECT)
 
         TFManagerInstance.register_tf_chain(
             self.config.sick2base,
@@ -199,8 +201,9 @@ class ChassisMotion:
         self._started = True
         return True
 
+    # 常规停止
     async def stop(self) -> None:
-        """停止当前动作并补 0 速；会话保留，可继续下一个动作。"""
+        """停止当前动作并补 0 速；会话保留，可继续下一个动作"""
         if not self._started:
             return
         if self.mode in (ChassisMode.DRY_RUN, ChassisMode.DRIVE):
@@ -209,8 +212,50 @@ class ChassisMotion:
         if self.mode == ChassisMode.DRIVE:
             await Move.send_test_speed(0.0, 0.0, 0.0)
 
+    async def pause_mpc(self) -> None:
+        """停止并取消 MPC 跟随，为短距离直接速度微调让出串口控制权。
+
+        微调阶段不再走导航/MPC；取消 mpc_loop 后只由 manual_velocity()
+        以 0xBB 速度帧直接控制，避免 mpc_loop 同时发 0 速覆盖微调命令。
+        """
+        if not self._started:
+            return
+        await Move.stop()
+        task = self._mpc_task
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            self._mpc_task = None
+        if self.mode == ChassisMode.DRIVE:
+            await Move.send_test_speed(0.0, 0.0, 0.0)
+
+    async def manual_velocity(
+        self,
+        vx: float,
+        vy: float,
+        wz: float,
+        duration: float,
+        hz: float = 20.0,
+    ) -> None:
+        """短时间直接发送速度帧，不经过 MPC/导航；结束必须补 0 速。"""
+        self._require_mode(ChassisMode.DRIVE, "manual_velocity")
+        duration = float(duration)
+        hz = float(hz)
+        if not (duration > 0 and hz > 0):
+            raise ValueError('duration and hz must be positive')
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + duration
+        period = 1.0 / hz
+        try:
+            while loop.time() < deadline:
+                await self.send_test_speed(vx, vy, wz)
+                await asyncio.sleep(period)
+        finally:
+            await self.send_test_speed(0.0, 0.0, 0.0)
+
+    # 调用常规停止，此后取消所有后台异步
     async def shutdown(self) -> None:
-        """停止动作、取消后台任务、终止串口子进程。可重复调用。"""
+        """停止动作、取消后台任务、终止串口子进程，可重复调用"""
         try:
             await self.stop()
         except Exception as exc:
@@ -241,6 +286,8 @@ class ChassisMotion:
             self.mode = None
             self._control = None
 
+    # 对外接口提供部分
+    # 绝对坐标移动
     async def move_to_point(
         self,
         target,
@@ -255,7 +302,7 @@ class ChassisMotion:
             min_distance=min_distance,
             timeout=timeout,
         )
-
+    # 相对距离移动
     async def move_relative(
         self,
         dx: float,
@@ -275,6 +322,81 @@ class ChassisMotion:
             timeout=timeout,
         )
 
+    async def run_async_test(
+        self,
+        dx: float,
+        dy: float,
+        dyaw: float = 0.0,
+        *,
+        duration: float = 15.0,
+        control_hz: float = 0.0,
+        ref_speed: float = Move.DEFAULT_REF_SPEED,
+        min_distance: float = Move.DEFAULT_MIN_DISTANCE,
+        timeout: float = Move.DEFAULT_TIMEOUT_S,
+    ) -> dict:
+        """并发跑位姿、移动和可选零速命令的异步诊断。
+
+        位姿走 ``baseLinkOdom`` 的 await，命令走连续两次 await；
+        MAIN 只调用本方法并打印结果，不在这里展开任务细节。
+        """
+        self._require_mode(ChassisMode.DRIVE, "run_async_test")
+        stats = {"awaits": 0, "timeouts": 0, "commands": 0, "last_pose": None}
+        tasks = [
+            asyncio.create_task(self._async_pose_probe(duration, stats)),
+            asyncio.create_task(
+                self.move_relative(
+                    dx, dy, dyaw,
+                    ref_speed=ref_speed,
+                    min_distance=min_distance,
+                    timeout=timeout,
+                )
+            ),
+        ]
+        if control_hz > 0:
+            tasks.append(
+                asyncio.create_task(
+                    self._async_command_probe(duration, control_hz, stats)
+                )
+            )
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*tasks), timeout=max(duration, timeout) + 2.0
+            )
+        except asyncio.TimeoutError:
+            print("[ChassisMotion] async test watchdog timeout", flush=True)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        return stats
+
+    async def _async_pose_probe(self, duration: float, stats: dict) -> None:
+        loop = asyncio.get_running_loop()
+        end = loop.time() + duration
+        while loop.time() < end:
+            try:
+                pose = await asyncio.wait_for(
+                    TFManagerInstance.baseLinkOdom, timeout=0.5
+                )
+            except asyncio.TimeoutError:
+                stats["timeouts"] += 1
+                continue
+            stats["awaits"] += 1
+            stats["last_pose"] = pose
+
+    async def _async_command_probe(
+        self, duration: float, hz: float, stats: dict
+    ) -> None:
+        loop = asyncio.get_running_loop()
+        end = loop.time() + duration
+        while loop.time() < end:
+            # 零速命令只测连续 await 与串口路径，不主动移动。
+            await self.send_test_speed(0.0, 0.0, 0.0)
+            await self.send_test_speed(0.0, 0.0, 0.0)
+            stats["commands"] += 2
+            await asyncio.sleep(1.0 / hz)
+
+    # 沿 A* 路径移动
     async def move_by_path(
         self,
         points,
@@ -315,6 +437,7 @@ class ChassisMotion:
             )
         )
 
+    # 台架测试用
     async def send_test_speed(self, vx: float, vy: float, wz: float) -> None:
         if not self._started:
             print("[ChassisMotion] 会话未启动，无法发测试速度", flush=True)

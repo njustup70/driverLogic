@@ -68,17 +68,24 @@ def generate_launch_description():
     rslidar_prefix = LaunchConfiguration("rslidar_prefix")
 
     # 兄弟容器由 compose 创建；这里只负责启动，不负责构建/创建。
+    # zenoh/vision 必须先于主逻辑启动；voxel 需要雷达数据开始后再启动，
+    # 否则 Voxel SLAM 会停在初始化阶段，不发布 camera_init -> aft_mapped。
     sidecars = ExecuteProcess(
         cmd=[
             "docker",
             "start",
             "zenoh_runtime",
             "vision_runtime",
-            "voxel_slam_ros2_runtime",
         ],
         output="screen",
         condition=IfCondition(start_sidecars),
     )
+    voxel_sidecar = ExecuteProcess(
+        cmd=["docker", "restart", "voxel_slam_ros2_runtime"],
+        output="screen",
+        condition=IfCondition(start_sidecars),
+    )
+    voxel_delayed = TimerAction(period=5.0, actions=[voxel_sidecar])
 
     try:
         driver_share = get_package_share_directory("my_driver")
@@ -171,7 +178,7 @@ def generate_launch_description():
             DeclareLaunchArgument(
                 "start_sidecars",
                 default_value="true",
-                description="是否 docker start zenoh/vision/voxel 兄弟容器",
+                description="是否 docker start zenoh/vision；voxel 延迟启动",
             ),
             DeclareLaunchArgument(
                 "start_hik",
@@ -205,6 +212,7 @@ def generate_launch_description():
                 else [LogInfo(msg="[R2n] my_driver not installed; sensors skipped")]
             ),
             foxglove,
+            voxel_delayed,
             main_delayed,
             rosbag_delayed,
         ]

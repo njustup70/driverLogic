@@ -24,6 +24,7 @@ import numpy as np
 from .astar import GridPlanner, nearest_free
 from .map import LETHAL, Costmap, inflate, load_map
 from .mpc_core.mpc_acados import AugmentedSwerveMPC
+from .path_smooth import smooth_path
 
 # 阶段常量
 IDLE = 'IDLE'
@@ -41,17 +42,25 @@ class Navigation:
     """A* 全局规划 + acados MPC 局部跟踪，纯 Python，不依赖 ROS。"""
 
     def __init__(self, map_yaml: str, *,
-                 inscribed_radius: float = 0.35,
-                 inflation_radius: float = 0.68,
+                 car_length: float = 0.60,
+                 car_width: float = 0.60,
+                 inscribed_radius: float = 0.45,
+                 inflation_radius: float = 0.90,
                  cost_weight: float = 2.0,
-                 ref_speed: float = 1.2,
-                 mpc_dt: float = 0.05,
-                 mpc_horizon: int = 35,
-                 v_max: float = 4.0,
-                 goal_tolerance: float = 0.02,
+                 ref_speed: float = 4.0,
+                 mpc_dt: float = 0.01,
+                 mpc_horizon: int = 175,
+                 v_max: float = 5.0,
+                 goal_tolerance: float = 0.05,
                  rotate_tolerance: float = 0.05,
                  rotate_gain: float = 2.5,
-                 rotate_max: float = 1.2) -> None:
+                 rotate_max: float = 1.2,
+                 smooth_loss: float = 0.03,
+                 smooth_radius: float = 0.35,
+                 smooth_adaptive: float = 0.58,
+                 speed_lookahead: float = 2.4,
+                 dalpha_max: float = 6.0,
+                 dv_max: float = 3.0,) -> None:
         # ---- 地图 ----
         base, occupied = load_map(map_yaml)
         cost = inflate(occupied, base.spec.resolution,
@@ -61,41 +70,149 @@ class Navigation:
         self.costmap = Costmap(data=cost, spec=base.spec)
         # 静态图保持不变；动态障碍叠加在副本上，不改原图
         self._static_cost = cost.copy()
+        # inscribed_radius 是「车体最坏朝向下的外接圆半径」，不是车宽的一半。
+        # 车头锁死时车身可能斜着走，此时需要的是外接圆而不是半宽；
+        # 取小了会让 A* 认为「能走」的地方车体实际侵入。
+        self.inscribed_radius = float(inscribed_radius)
         self._inscribed_cells = max(1, int(round(inscribed_radius / base.spec.resolution)))
         self.cost_weight = float(cost_weight)
-        self.planner = GridPlanner(self.costmap, cost_weight=cost_weight)
+
+        # ---- 路径平滑 ----
+        # A* 是八邻域搜索，产物是 0/45/90° 的阶梯；CubicSpline 是插值，
+        # 会忠实复现阶梯（曲率半径只有几厘米），车跟不出来。
+        # 平滑器把阶梯换成「直线段 + 圆弧」，三步：
+        #   ① 视线拉直 ② 圆弧倒角 ③ 5 cm 稠密重采样
+        # 圆弧上每一点都检查离障 >= margin，窄处干脆不倒角。
+        #
+        # smooth_loss 是「允许平滑后比原路径再贴墙多少」：
+        #   大 → 圆弧能切得更狠、曲率更好，但余量被吃掉后一偏就撞；
+        #   小 → 保住余量，但圆弧放不下、曲率改善有限。
+        #
+        # 直角拐角注意：R 的圆弧在 90° 角上会往墙里切 0.414·R
+        # （R=0.50 → 20.7 cm），远大于 loss 量级，所以直角处的圆弧
+        # 基本都会被拒、退化成尖角 —— 这是正确行为。
+        self.smooth_loss = float(smooth_loss)          # 允许比原路径再让出多少 [m]
+        self.smooth_radius = float(smooth_radius)      # 圆弧半径 [m]
+        self.smooth_adaptive = float(smooth_adaptive)   # 折点附近余量小于它就不倒角 [m]
 
         # 到最近障碍的距离场（启动时算一次，约 60 ms），用来判断通道宽窄
         from scipy import ndimage
         self._dist_field = ndimage.distance_transform_edt(~occupied) * base.spec.resolution
 
-        # 按通道宽度分档限速。**默认关闭**——让 MPC 自己按 4 m/s 的约束决定速度。
-        # 需要重新打开时，把 speed_widths 填回去：
-        #     ((1.30, 0.30), (2.00, 0.45))
-        # 窄门必须降速：1 m 门、0.65 m 车，超过 0.5 m/s 时下坡侧滑会让车偏 15 cm
-        self.speed_widths = ((1.30, 0.30), (2.00, 0.80))
         self.speed_wide = float(ref_speed)
-        # 转角限速：v <= sqrt(a_lat / kappa)。
-        # 参考点是按时间等距推进的，转角处路径弯曲而参考点"直线前进"，
-        # MPC 会在"贴路径"和"追参考点"之间反复权衡，表现为来回修正、绕圈。
+        self.car_length = float(car_length)
+        self.car_width = float(car_width)
+
+        # 车体外接圆半径 = 车头锁死、车身斜着走时需要的包络。
+        # 「车体到障碍」要按它算，按车宽一半算会严重高估余量。
+        self.car_sweep_radius = 0.5 * math.hypot(self.car_length, self.car_width)
+
+        # 余量 = 到墙距离 − 车体外接圆 = **还能横向偏多少不碰车体**
+        # 限速前瞻长度 [m]：取 [s_now, s_now+它] 区间内的最小限速
+        self.speed_lookahead = float(speed_lookahead)
+
+        # ---- α 抑制：车头没对正路径方向就不许提速 ----
+        #   限速表只看"路径本身"（余量、曲率），看不到车头还歪着。
+        #   U 型弯出弯后路径已经变直、限速立刻放开，而 α 还要 1 s 才转完，
+        #   车就会斜着加速冲出去。这里用 α 直接压一档。
+        #   |α| <= free 不惩罚；超过 free 后线性衰减，到 free+span 时压到 floor。
+        # 只在曲率大于 alpha_curve_kappa（R < 2 m）的地方启用 —— 直道不参与
+        self.alpha_curve_kappa = 0.50
+        # α 抑制的"曲率窗口"半径 [m]。
+        # 判据不能只看当前点：出弯后 0.3 m 曲率就掉到 0.1，而车头 α 从
+        # 90° 归零要 0.39 s（dα=4.0），4 m/s 下要走 1.56 m。只看当前点
+        # 会在出弯瞬间关掉抑制，车斜着加速冲出去。
+        # 取前后各 1.5 m 窗口内的**最大**曲率，让抑制在出弯后自然延续。
+        self.alpha_window = 1.5
+        # ---- 制动包络 ----
+        # 规划层用的减速度 [m/s²]，故意小于 MPC 的 dv_max（3.0）：
+        # MPC 是渐近逼近，不是 bang-bang，按满打满算会在末端刹不住。
+        self.brake_decel = 2.0
+        # 弯道限速用的「转向率系数」：只用 k_steer 去匹配路径曲率，
+        # 把 dα_max(=6.0) 的剩余部分留给弯中修正横向偏差。
+        # 弯道转向系数：只占用 k_steer/dalpha_max 的比例去匹配路径曲率，
+        # 其余留给弯中修正。2.2 时 R=0.35 只给 0.77 m/s 偏保守；
+        # 2.8 给 0.98 m/s，仍留 53% 转向余量（2.8/6.0 = 47%）。
+        # 2.8 → 3.4：曲率匹配占用 57%（3.4/6.0），余量 43%。
+        # 再往上（>4.0）余量只剩 33%，弯中修正会不够。
+        self.k_steer_limit = 3.4
+        # 规划层用的加速度 [m/s²]，同样小于 dv_max，避免"理论上一脚到 4.0"。
+        self.accel_plan = 3.0
+        self.alpha_speed_free = 0.20     # rad（约 11°）
+        self.alpha_speed_span = 0.90     # rad
+        self.alpha_speed_floor = 0.35    # 最低压到 35%
+        # 转向角速率的物理上限 [rad/s]，要和 mpc_acados.py 里 dα 的约束一致。
+        # 车头锁死时拐弯全靠 α：v/R <= dα → 弯道速度上限 = dα·R。
+        self.dalpha_max = float(dalpha_max)
+
+        # 纵向加速度上限 [m/s²]，要和 mpc_acados.py 里 dv 的约束一致。
+        # 掉头/折返不靠转弯，靠 v 变号（α 不变），真正的约束是制动距离：
+        #     v <= sqrt(2 · dv · 可用横向空间)
+        self.dv_max = float(dv_max)
+
+
+        # 最近一帧的横向偏差 [m]，正=偏左（路径法向）。供外部监控/可视化用。
+        self.last_lateral = 0.0
+        # 曲率限速：v <= sqrt(a_lat / κ)。
+        # 参考点按时间等距推进，转角处路径弯曲而参考点「直线前进」，
+        # MPC 会在「贴路径」和「追参考点」之间反复权衡，表现为来回修正。
         # 按曲率把推进速度降下来，两者就不冲突了。
-        self.lat_acc_max = 100.0        # 允许的最大横向加速度 [m/s²]
-        self.speed_min = 0.20         # 再慢也不低于这个
+        self.lat_acc_max = 7.0          # 允许的最大横向加速度 [m/s²]
+        # 弯道速度下限。视野 = v·dt·N，压低它会缩短前视距离。
+        self.speed_min = 1.20         # 再慢也不低于这个
 
         # 路径上每点的限速（set_goal 时算）
         self._path_s: np.ndarray | None = None
         self._path_vmax: np.ndarray | None = None
 
-        # ---- 动态障碍（雷达）----
-        # 动态避障总开关。默认关闭 —— 底盘还没接雷达时不会有任何数据，
-        # 保持关闭也能避免"订阅了不存在的话题"这类困惑。
-        # 接上 MS200 之后设 True（或者直接调 set_scan，会自动打开）。
-        self.enable_dynamic_obstacles = False
+        # ---- 动态障碍 ----
+        # 总开关。关着时 set_scan / set_obstacle_points / add_manual_obstacle
+        # 全部直接 return，update() 也不做「障碍挡路 → 重规划」。
+        # 本库只认「世界坐标点云」这一种输入，不关心它来自激光雷达、
+        # 视觉还是仿真真值 —— 那是调用方的事。
+        self.enable_dynamic_obstacles = True
         self._dynamic_points: np.ndarray | None = None   # (N, 2) 世界坐标
+        # 调试层：手动加的障碍（Foxglove 点选）。和 _dynamic_points 分开存，
+        # 因为 set_scan / set_obstacle_points 是**全量替换**，会把手动加的冲掉。
+        self._manual_points: np.ndarray | None = None
+        # 手动障碍的**中心**（x, y, radius），给可视化用；_manual_points 是圆周采样
+        self._manual_centers: list[tuple[float, float, float]] = []
         self._scan_dirty = False
         self._last_replan = 0.0
-        self.replan_interval = 0.4        # 最快重规划间隔 [s]
-        self.obstacle_clearance = 0.05    # 动态障碍额外余量 [m]
+        # 最快重规划间隔。一次重规划 A* 50~70 ms + smooth 10~20 ms ≈ 70~100 ms，
+        # 相邻两次之间要留 2~3 倍余量；再小会让 /cmd_vel 明显掉频。
+        self.replan_interval = 0.25       # 最快重规划间隔 [s]
+        self.blocked_retry_interval = 0.6 # 被堵死时多久重试一次 [s]
+        # 动态障碍的膨胀半径（A* 会绕开这么远）。
+        # 对手是**运动的**：膨胀太小，对方稍微一动就压上路径、立刻触发重规划，
+        # 路径反复变化反而让车走不稳。放大后 A* 主动绕远，给运动留出缓冲。
+        #
+        # 0.40 m + 方块外接圆 0.46 m ⇒ A* 保证车中心离对方中心至少 0.86 m。
+        # ⚠ 通道宽度 < 2 × 这个值 时 A* 可能无解。
+        #   1.40 是按 11×11 的 rc2027 调的；在 5.5×3.1 的 L2 场里太宽。
+        #   0.80 → 0.40：L2 两侧通行带从 0.24 m 放宽到 0.64 m。
+        self.dynamic_inflate_radius = 0.40   # [m]
+        # 触发重规划的距离（**从障碍表面算**，即到 _dynamic_points 的最近距离）。
+        # 换成从障碍几何中心算 = 它 + 障碍外接圆半径（仿真方块 0.46 m）。
+        #     0.30 + 0.46 = 0.76 m   ← 从中心算 0.76 m 内有障碍就重规划
+        # 必须保持 < dynamic_inflate_radius，否则 A* 刚绕开又判挡路，
+        # 会变成每 replan_interval 重规划一次、路径乱变。
+        # 它只影响「什么时候重新规划」，不影响 A* 给障碍留多宽。
+        self.block_threshold = 0.30
+        # ---- 动态障碍距离限速（离得越近越慢）----
+        # 用的是「车体外缘到障碍表面的净间隙」 gap = d(车中心,障碍点) - car_sweep_radius。
+        # 速度按制动距离公式给出：  v = sqrt(2·a·(gap − stop_gap))
+        #   gap <= stop_gap            → 0（刹停）
+        #   gap >= full_gap            → 不限制（由限速剖面决定）
+        # full_gap 只是截断点，真正「从哪开始减速」由 a 决定：
+        # a 大则曲线陡、很快就满速，full_gap 提再大也不起作用。
+        # 车心到对方车心的距离 = gap + 0.884（两侧外接圆之和）。
+        self.dyn_stop_gap = 0.10     # [m] 净间隙降到这个值 → 速度 0
+        # 外圈（预警）范围：3.00 → 2.00，因为 dv_max=3.0 时从 4 m/s 刹停
+        # 只需 4²/(2·3) = 2.67 m，2 m 的预警圈已经够用。
+        self.dyn_full_gap = 2.00     # [m] 净间隙超过这个值 → 不限制
+        self.dyn_brake_a = 3.0       # [m/s²] 限速曲线用的等效减速度
+        self.obstacle_clearance = 0.05       # 兼容旧字段，已不参与膨胀计算
 
         # ---- MPC ----
         self.mpc = AugmentedSwerveMPC(dt=mpc_dt, n_horizon=mpc_horizon)
@@ -110,6 +227,9 @@ class Navigation:
         self._phase = IDLE
         self._goal: tuple[float, float, float] | None = None
         self._path: np.ndarray | None = None
+        # 每次规划（含重规划）自增，供外部检测路径是否变了
+        self._path_version = 0
+        self._raw_path: np.ndarray | None = None      # 平滑前的 A* 栅格路径
         self._blocked = False       # 当前是否因障碍无法前进
         # ---- 死锁脱困 ----
         # MPC 的动力学 f=[v·cos(θ+α), v·sin(θ+α)] 在 v=0、α=0 处，
@@ -135,10 +255,20 @@ class Navigation:
         return self._goal
 
     def set_goal(self, x: float, y: float, yaw: float = 0.0,
-                 pose: tuple[float, float, float] | None = None) -> bool:
+                 pose: tuple[float, float, float] | None = None,
+                 is_replan: bool = False) -> bool:
         """规划到目标。返回 False 表示不可达（此时状态不变）。
 
         ``pose`` 是当前位姿，省略时用上一次 ``update`` 传入的值。
+
+        ``is_replan=True`` 表示这是「动态障碍挡路」触发的重规划，**不是新任务**：
+        路径、速度剖面照常重算，但不动以下状态 ——
+            mpc.last_aug_state  （v / α 保持连续，不能归零）
+            mpc.startup_hold    （不能触发 0.10 m/s 的起步对齐窗口）
+            _phase              （ALIGN 阶段不该被打回 TRACK）
+            _stuck_frames / _anchor
+            warm-up 空跑        （solver 正在跑，warm start 就是当前状态）
+        否则车在行驶中每次重规划都会「刹一下再重新加速」，一顿一顿的。
         """
         start = pose if pose is not None else self._last_pose
         if start is None:
@@ -157,11 +287,12 @@ class Navigation:
             return False
 
         # 起点**强制**可通行：车就在这儿，不管图上怎么说都必须从这儿出发。
-        # 之前用 nearest_free 找 40 cm 内的空格，车停在围栏旁或被动态障碍
-        # 的膨胀覆盖时，找不到空格就直接规划失败 —— 表现为"发了目标车不动"。
-        r = 100
-        plan_cost[max(0, sj - r):min(height, sj + r),
-                  max(0, si - r):min(width, si + r)] = 0
+        # 开洞半径要覆盖车体外接圆，不能只开 3×3 格：
+        # 车一旦落进动态障碍的膨胀区，洞外全是 LETHAL，
+        # A* 从起点就迈不出去 → 无解 → _blocked 永久卡死。
+        r_open = max(1, int(math.ceil(self.car_sweep_radius / spec.resolution)))
+        plan_cost[max(0, sj - r_open):min(height, sj + r_open + 1),
+                  max(0, si - r_open):min(width, si + r_open + 1)] = 0
         s = (si, sj)
 
         # 终点允许吸附：用户可能点到了围栏上
@@ -181,17 +312,134 @@ class Navigation:
             return False
 
         points = np.array([spec.index_to_world(i, j) for i, j in indices])
+        self._raw_path = points
+        points = smooth_path(points, self._dist_field, spec,
+                             min_clearance=self.inscribed_radius,
+                             loss=self.smooth_loss,
+                             radius=self.smooth_radius,
+                             adaptive=self.smooth_adaptive)
         self.mpc.set_path(points, target_yaw=float(yaw), ref_speed=self.ref_speed)
+
+        # ============================================================
+        # 以下整段是「新任务」的起步初始化，重规划时**全部跳过**。
+        # 重规划时车还在跑，把 v 归零 / 触发 0.10 m/s 对齐窗口 / 退回 TRACK，
+        # 都会让车在行驶中莫名其妙刹一下。
+        # ============================================================
+        if not is_replan:
+            # ★ 清除上一次导航累积的增广状态，让每次设目标都等价于「第一次」。
+            #   第一次设目标时 last_aug_state 就是 zeros(3)（v = α = ω = 0），
+            #   这里显式清零后：
+            #     · old_alpha = 0  -> k_turns 恒为 0，α0 直接落在 [-π, π]
+            #     · hold_time 退化成 |α0| / 6，和第一次完全一致
+            #     · 上一次导航攒下的 α（可能是 -270°、甚至 -1500°）不再带入本次
+            #   副作用是 α 永远不会累积到 ±20π，也不会出现「同一个舵向的
+            #   远端表示」——那正是求解器绕一大圈的触发条件。
+            self.mpc.last_aug_state = np.zeros(3, dtype=np.float64)
+
+            # ★ 把 MPC 内部的 α 初值设成「路径方向 − 车头方向」。
+            #   α 是增广状态，默认从 0 开始（= 运动方向与车头一致），
+            #   于是起步时要靠 dα 一格格爬过去：90° 差要 0.39 s、
+            #   4 m/s 下白走 1.57 m 的斜线，看起来就是"启动不按路径走"。
+            #   直接给它正确的初值，MPC 第一帧起就知道该往哪走。
+            try:
+                if len(points) >= 2:
+                    seg = points[1] - points[0]
+                    path_heading = math.atan2(float(seg[1]), float(seg[0]))
+                    alpha0 = wrap_angle(path_heading - float(start[2]))
+
+                    # ① v 归零：到点时速度剖面已压到 0.8 m/s，若保留 v_old，
+                    #   第二次发目标第一帧就带 0.8 m/s 冲向旧轮角方向
+                    #   （物理轮子还没转到 alpha0），0.3 s 甩出 ~0.24 m。
+                    #   alpha0 仍覆写（cos(Δα)=1，v=0 不会锁死）。
+                    old_alpha = float(self.mpc.last_aug_state[1])
+
+                    # ★ 在 alpha0 + 2πk 的所有等价表示里，取离当前 alpha
+                    #   最近的那个。
+                    #   yaw 锁死后车身朝向只是 α 的参考系零点、没有物理含义，
+                    #   α 与 α±2π 描述的是同一个舵向，所以"对齐到路径方向"
+                    #   不该隐含要求舵轮转到某个特定数字。取最近表示可以让
+                    #   本次实际转舵量最小，不会平白多转一两圈。
+                    k_turns = round((old_alpha - alpha0) / (2.0 * math.pi))
+                    alpha0 += 2.0 * math.pi * k_turns
+
+                    self._align_hold_time = min(
+                        abs(alpha0 - old_alpha) / 6.0, 0.30)
+                    self._goal_start_time = time.monotonic()
+                    self.mpc.last_aug_state = np.array(
+                        [0.0, alpha0, 0.0], dtype=np.float64)
+
+                    # ② 对齐窗口交给 MPC：_stage_queries 在这个窗口内把参考点
+                    #   推进速度压到 0.10 m/s（软限制，不碰 acados 的 ubx），
+                    #   让物理舵轮先转正、车只走 ~3 cm。
+                    self.mpc.startup_hold = (self._goal_start_time,
+                                             self._align_hold_time)
+            except Exception:                      # noqa: BLE001
+                pass
+
+        # ★ 把求解器 176 步预测状态里的 α 全部同步成 alpha0。
+        #   否则它们还停在旧任务的 α（第一次启动时是 0），求解器会先把 α
+        #   拖回旧值、再从零爬回来 —— 实测 alpha0=180° 时 α 从 +180 一路
+        #   走到 -124° 再继续，dα 全程打满，1.4 秒才转完，期间车几乎不动
+        #   （「原地蠕动」），转完后速度猛地释放（「peng 冲出去」）。
+        #   只改 α，位置 / θ / v 保持不动，改动最小。
+        if not is_replan:
+            try:
+                self._sync_solver_alpha(float(self.mpc.last_aug_state[1]))
+            except Exception as exc:           # noqa: BLE001
+                print(f'[MPC] α 初值同步跳过（{exc}）', flush=True)
 
         self._goal = (float(x), float(y), float(yaw))
         self._path = points
+        self._path_version += 1
+        self._kick_frames = 0
+
         self._build_speed_profile(points)
-        self._phase = TRACK
+
+        # 把速度剖面交给 MPC：_stage_queries 按 v(s) 逐阶段积分生成参考点，
+        # 弯道处参考点自己慢下来（间距随 v 变化），MPC 为了不跑过头会主动
+        # 输出负 dv 提前刹车，而不是被恒定 4 m/s 的参考点拽着冲弯。
+        try:
+            self.mpc.speed_profile = (
+                np.asarray(self.mpc.path_planner.s_samples, dtype=float),
+                np.asarray(self._path_vmax, dtype=float),
+            )
+        except Exception:                      # noqa: BLE001
+            self.mpc.speed_profile = None
+        # 重规划时保留 phase（ALIGN 不该被打回 TRACK）、
+        # _stuck_frames / _anchor（卡死计数和位移锚点跟路径无关）
+        if not is_replan:
+            self._phase = TRACK
+            self._stuck_frames = 0
+            self._anchor = None
         self._blocked = False
         self.last_error = ''
-        self._stuck_frames = 0
-        self._anchor = None
         self._last_replan = time.time()
+
+        # ★ 空跑几次 mpc.update()，让 SQP_RTI 用「新参考轨迹」迭代几轮，
+        #   冲掉上一个目标残留的解。
+        #   只在**新任务**时做：重规划时 solver 正在连续运行，warm start
+        #   就是当前状态，反而是最好的初值，再空跑只会白白多吃 5 次求解。
+        #   SQP_RTI 用上一帧的解做线性化点；第二次及以后发目标时求解器
+        #   内部还是「上一个目标终点附近」的解，新目标的参考轨迹位置和
+        #   朝向完全不同，前几帧会在错误的线性化点展开，输出异常控制量
+        #   → 起步冲出、整条路线进入过冲。
+        #   这里不依赖 solver.reset()（各 acados 版本行为不一），也不把
+        #   x/u 全铺成当前位姿（那等于告诉 RTI「车停原地」，而参考点已
+        #   延伸到 7 m 外，首帧仍会输出大控制量），而是让 RTI 自己用正确
+        #   的参考多迭代几次。临时关 startup_hold，跑完把状态恢复回去。
+        if not is_replan:
+            try:
+                hold_saved = getattr(self.mpc, 'startup_hold', None)
+                state_saved = np.array(self.mpc.last_aug_state, dtype=float, copy=True)
+                self.mpc.startup_hold = None
+                p0 = np.array([float(start[0]), float(start[1]), float(start[2])])
+                for _ in range(5):
+                    self.mpc.update(p0)
+                self.mpc.last_aug_state = state_saved
+                self.mpc.startup_hold = hold_saved
+            except Exception as exc:           # noqa: BLE001
+                print(f'[MPC] warm start 预热跳过（{exc}）', flush=True)
+
         return True
 
     def update(self, x: float, y: float, yaw: float):
@@ -235,17 +483,39 @@ class Navigation:
             self._scan_dirty = False
             self._last_replan = time.time()
             if not self.set_goal(self._goal[0], self._goal[1], self._goal[2],
-                                 pose=self._last_pose):
+                                 pose=self._last_pose, is_replan=True):
                 # 被堵死：先停下来等障碍移开，主逻辑可通过 nav.blocked 判断
                 self._blocked = True
             else:
                 self._blocked = False
 
         if self._blocked:
-            return (0.0, 0.0, 0.0)
+            # ★ 被堵住时必须定期重试，否则永久卡死。
+            #   障碍移开、或者车被推到别处之后，这里不重试就永远醒不过来。
+            if (self._goal is not None
+                    and time.time() - self._last_replan > self.blocked_retry_interval):
+                self._last_replan = time.time()
+                if self.set_goal(self._goal[0], self._goal[1], self._goal[2],
+                                 pose=self._last_pose, is_replan=True):
+                    self._blocked = False
+                else:
+                    return (0.0, 0.0, 0.0)
+            else:
+                return (0.0, 0.0, 0.0)
 
-        # ---- 按通道宽度调整参考速度 ----
-        self._apply_speed_limit()
+        # ---- 横向偏差监控 ----
+        # 这是"车实际偏离规划路径多少"，和 MPC 代价里那个 lateral_err
+        # （预测未来的偏差）不是一回事。外部可以读 nav.last_lateral 做告警/降速。
+        self.last_lateral = self._lateral_error(x, y)
+
+        # ---- 动态障碍距离限速：离得越近参考点推进越慢 ----
+        self.mpc.dynamic_speed_cap = self._speed_cap_from_obstacles()
+
+        # 记录 TRACK 阶段的车头：下次 set_goal 修正 old_alpha 参考系要用
+        # （ALIGN 阶段车头会原地转，但 α 不会跟着更新）
+        self._track_yaw = float(yaw)
+
+        # ---- 按横向余量调整参考速度 ----
 
         # ---- 阶段 ①：MPC 跟踪 ----
         u = self.mpc.update(np.array([x, y, yaw]))
@@ -290,6 +560,36 @@ class Navigation:
         return (vx, vy, wz)
 
     # ================================================================
+    # 求解器 α 初值同步
+    # ================================================================
+    def _sync_solver_alpha(self, alpha0: float) -> None:
+        """把求解器 176 步预测状态里的 α 全部设成 alpha0。
+
+        为什么需要
+        ----------
+        acados 的 SQP-RTI 用「上一次的解」当线性化点。新任务时 x0 的 α
+        被钉成 alpha0，但预测轨迹里的 α 还停在旧值（第一次启动时是 0）。
+        求解器会先把 α 拖回旧值、再重新爬回 alpha0：
+
+            alpha0 = 180° 时实测：α 从 +180° 一路走到 -124° 还没停，
+            全程 dα 打满 6 rad/s，1.4 秒才转完一圈，期间车几乎不动
+            （「原地蠕动」），转完后速度猛地释放（「peng 冲出去」）。
+
+        只改 α（状态第 5 项），位置 / θ / v 保持原样，所以不会破坏预测
+        轨迹的空间部分，比整体重写保守得多。
+
+        只在「新任务」时调用；重规划时车正在跑，当前 α 就是对的。
+        """
+        n = int(self.mpc.n_horizon)
+        if n <= 0:
+            return
+        a = float(alpha0)
+        for k in range(n + 1):
+            xk = np.array(self.mpc.solver.get(k, "x"), dtype=np.float64)
+            xk[4] = a
+            self.mpc.solver.set(k, "x", xk)
+
+    # ================================================================
     # 按通道宽度限速
     # ================================================================
     def _build_speed_profile(self, points: np.ndarray) -> None:
@@ -308,21 +608,103 @@ class Navigation:
         dist = np.zeros(len(points), dtype=np.float64)
         dist[ok] = self._dist_field[j[ok], i[ok]]
 
-        clearance = dist * 2.0        # 近似通道宽度
-        vmax = np.full(len(points), self.speed_wide, dtype=np.float64)
-        for thr, v in self.speed_widths:
-            vmax = np.where(clearance < thr, np.minimum(vmax, v), vmax)
+        # 允许的横向偏差 = 到墙距离 − 车体外接圆（折返制动还要用）
+        margin = dist - self.car_sweep_radius
 
-        # 曲率限速
+        # 曲率（曲率限速、折返判定都要用）
         kappa = self._curvature(points)
-        v_curve = np.sqrt(self.lat_acc_max / np.maximum(kappa, 1e-3))
+
+        # 速度只由路径的**拐弯**决定：直道一律 speed_wide，
+        # 弯道按曲率/转向速率压，掉头按制动距离压。
+        vmax = np.full(len(points), self.speed_wide, dtype=np.float64)
+
+
+        # ---- 曲率限速：两个约束取较严的那个 ----
+        #   ① 横向加速度   v <= sqrt(a_lat · R)
+        #   ② 转向速率     v <= dα · R
+        #
+        # ② 是瓶颈：车头锁死（ω≡0），拐弯只能靠 α，而 α 的变化率受
+        # dalpha_max 限制。半径越小，转向速率约束越紧，通常比 ① 更严。
+        radius = 1.0 / np.maximum(kappa, 1e-3)
+        v_lat = np.sqrt(self.lat_acc_max * radius)      # 横向加速度
+        v_steer = self.k_steer_limit * radius           # 转向速率（留余量）
+        v_curve = np.minimum(v_lat, v_steer)
+
+        # ---- 掉头 / 折返：不能用曲率限速 ----
+        # 全向车折返靠 v 变号（α 不用变、车头不转、扫掠宽度不变），
+        # 根本不存在"转弯半径"。而曲率在这种地方会算出 R≈5 cm
+        # （5 cm 采样步长 + 两段平行反向造成的数值假象），
+        # v_steer = dα·R ≈ 0.15，再被 speed_min 兜底到 0.20 —— 表现就是"刹停"。
+        #
+        # 折返真正的约束是**制动距离**：把 v 从 +v 变成 −v，
+        #     v <= sqrt(2 · dv · 可用横向空间)
+        # 宽处（余量 0.37 m）给 1.22 m/s，窄门（余量 0.07 m）给 0.53 m/s。
+        theta = np.arctan2(np.diff(points[:, 1]), np.diff(points[:, 0]))
+        turn = np.zeros(len(points))
+        if len(theta) > 1:
+            # theta 有 n-1 个，diff 之后 n-2 个，正好对应 turn[1..n-2]
+            # （turn[k] = 第 k-1 段与第 k 段之间的转角）
+            turn[1:-1] = np.abs(np.diff(np.unwrap(theta)))
+        # ★ 只有"真折返"才走制动距离，阈值必须开到 150°。
+        #
+        #   折返的定义是"路走不下去了、得原路返回"——两段平行反向，
+        #   单点转角接近 180°，车靠 v 变号（α 不用变、车头不转）。
+        #   这种地方不存在转弯半径，曲率算出来是采样假象（R≈5 cm）。
+        #
+        #   而「圆弧转过 90°」是真正的弯道，有明确半径，必须走曲率限速。
+        #   阈值取小了会把弯道误判成折返，v_brake 把曲率限速整个覆盖掉。
+        sharp = turn > np.radians(150.0)
+        if sharp.any():
+            v_brake = np.sqrt(2.0 * self.dv_max * np.maximum(margin, 1e-3))
+            # 这里必须**替换**不是取 min：折返处的曲率是采样假象
+            # （两段平行反向 → R≈2 mm → v_steer≈0.008），取 min 会把它
+            # 算进去，再被 speed_min 兜到 0.20，等于原地刹停。
+            # 90° 圆弧因为阈值已经开到 150°，根本不会进这个分支。
+            v_curve = np.where(sharp, v_brake, v_curve)
+
         vmax = np.minimum(vmax, np.maximum(v_curve, self.speed_min))
 
-        # 沿弧长累计，供 update 查表
+        # 沿弧长累计
         seg = np.hypot(np.diff(points[:, 0]), np.diff(points[:, 1]))
         s = np.concatenate(([0.0], np.cumsum(seg)))
+
+        # ---- 后向制动包络 ----
+        # 现在"前方有多快"是靠区间最小硬压的，结果是不连续：s_now 一动，
+        # 区间边界扫过低速点，ref 就阶跃一次。
+        # 物理上正确的约束是制动距离：
+        #     v(s)² <= v(s')² + 2·a·(s' − s)   对任意 s' >= s
+        # 从终点往起点扫一遍就等价于取所有 s' 的 min，O(N)。
+        v_raw = vmax.copy()
+        # 终点必须停车，这是包络的边界条件。
+        # 不设的话后向扫描从满速出发往前推，末段速度会一路往上爬，
+        # 车到终点不但不减速还在加速。
+        vmax[-1] = self.speed_min
+
+        # 后向：刹车够不够（往终点方向扫）
+        for i in range(len(vmax) - 2, -1, -1):
+            ds = float(s[i + 1] - s[i])
+            ceiling = math.sqrt(vmax[i + 1] ** 2 + 2.0 * self.brake_decel * ds)
+            if ceiling < vmax[i]:
+                vmax[i] = ceiling
+        # ★ 起点同理：车起步时速度是 0，不该一上来就要求 4.0。
+        #   但起点不强制为 0 —— 如果任务是从运动状态接管的，硬压到 0 会急刹。
+        #   改成"取包络值与起点实际可达值"，由后续 update 自然处理。
+        vmax[0] = min(vmax[0], math.sqrt(max(vmax[1], 0.0) ** 2
+                                          + 2.0 * self.accel_plan
+                                          * max(float(s[1] - s[0]), 1e-6)))
+
+        # 前向：加速够不够（往起点方向扫）
+        # 少了这一步，弯道出口的速度会直接跳回满速，
+        # 阶跃超过加速度物理能力，阶梯只是换了个方向。
+        for i in range(1, len(vmax)):
+            ds = float(s[i] - s[i - 1])
+            ceiling = math.sqrt(vmax[i - 1] ** 2 + 2.0 * self.accel_plan * ds)
+            if ceiling < vmax[i]:
+                vmax[i] = ceiling
+
         self._path_s = s
         self._path_vmax = vmax
+        self._path_vmax_raw = v_raw
 
     @staticmethod
     def _curvature(points: np.ndarray) -> np.ndarray:
@@ -336,21 +718,18 @@ class Navigation:
         num = np.abs(dx * ddy - dy * ddx)
         return np.where(denom > 1e-9, num / np.maximum(denom, 1e-9), 0.0)
 
-    def _apply_speed_limit(self) -> None:
-        """按车当前弧长位置设置 MPC 的参考推进速度。"""
-        if self._path_s is None or self._last_pose is None:
-            return
+    def _lateral_error(self, x: float, y: float) -> float:
+        """车相对规划路径的横向偏差 [m]（路径法向，左正右负）。"""
         end = self.mpc.path_planner
         if len(end.x_path) == 0:
-            return
-        s_now = end.get_nearest_s(self._last_pose[0], self._last_pose[1])
-        # 往前看 2 m 取最严格的限制。
-        # 视野只有 1.5 m 时是"到了窄道才减"，来不及；
-        # 提前 2 m 减速，车到弯道/窄门前速度已经降下来了。
-        look = s_now + 0.6
-        k = int(np.searchsorted(self._path_s, min(look, self._path_s[-1])))
-        k = max(0, min(k, len(self._path_vmax) - 1))
-        self.mpc.ref_speed = float(self._path_vmax[k])
+            return 0.0
+        try:
+            s_now = end.get_nearest_s(x, y)
+            ref = end.get_state_by_s(s_now)
+        except (ValueError, IndexError):
+            return 0.0
+        nx, ny = -math.sin(ref[2]), math.cos(ref[2])   # 路径法向
+        return float((x - ref[0]) * nx + (y - ref[1]) * ny)
 
     # ================================================================
     # 动态障碍
@@ -404,9 +783,84 @@ class Navigation:
         self._dynamic_points = pts
         self._scan_dirty = True
 
+    def add_manual_obstacle(self, x: float, y: float,
+                            radius: float = 0.12) -> None:
+        """调试用：在 (x, y) 加一个圆形障碍，**累加**，不会被感知数据冲掉。
+
+        给 Foxglove 点选测试用。内部按圆周采样成点，和感知进来的障碍
+        走同一套膨胀和挡路判定。
+        """
+        if not self.enable_dynamic_obstacles:
+            return
+        n = max(8, int(round(2 * math.pi * radius / 0.05)))
+        a = np.linspace(0.0, 2.0 * math.pi, n, endpoint=False)
+        ring = np.column_stack([x + radius * np.cos(a), y + radius * np.sin(a)])
+        if self._manual_points is None or len(self._manual_points) == 0:
+            self._manual_points = ring
+        else:
+            self._manual_points = np.vstack([self._manual_points, ring])
+        self._manual_centers.append((float(x), float(y), float(radius)))
+        self._scan_dirty = True
+        # 手动障碍是"立刻出现"的，不该再等 replan_interval —— 等 0.4 s
+        # 车已经开过去 0.5 m 了。
+        self._last_replan = 0.0
+
+    def clear_manual_obstacles(self) -> None:
+        """清空手动加的障碍（不动感知层的）。"""
+        self._manual_points = None
+        self._manual_centers.clear()
+        self._scan_dirty = True
+
+    def _speed_cap_from_obstacles(self) -> float | None:
+        """根据「我方车体到对方车体」的净间隙给出参考速度上限。
+
+        距离口径（这是用户最初的设计意图）：
+            取车**当前位置**到障碍表面最近点的距离 —— 不是「障碍到路径」。
+            之前误写成「障碍到剩余路径」，结果对方车挂在很远的未来路径旁，
+            车还没走到速度就被压到 0，表现为「离得挺远就被无形的屏障挡住」。
+
+            gap = dist(车中心, 最近障碍表面点) − car_sweep_radius
+                gap <= stop_gap            → 0（刹停）
+                gap >= full_gap            → 不限制
+                中间 → v = sqrt(2·a·(gap − stop_gap))，夹到 [0, speed_wide]
+
+        这样语义就是纯粹的「两车贴多近」：
+            净间隙 0.25 m → 停；2.00 m → 开始减速；中间按制动曲线。
+        """
+        pts = self._all_obstacle_points()
+        if pts is None or len(pts) == 0:
+            return None
+        if self._last_pose is None:
+            return None
+
+        car = np.array([float(self._last_pose[0]), float(self._last_pose[1])],
+                       dtype=np.float64)
+        # (M,) ：车中心到每个障碍表面点的距离，取最近的
+        dp = float(np.sqrt(((pts - car) ** 2).sum(-1)).min())
+
+        # dp 是「车中心 → 障碍表面」，减掉车体外接圆得到净间隙
+        gap = dp - self.car_sweep_radius
+
+        if gap >= self.dyn_full_gap:
+            return None                       # 够远，不限制
+        if gap <= self.dyn_stop_gap:
+            return 0.0                        # 太近，刹停
+        v = math.sqrt(2.0 * self.dyn_brake_a * (gap - self.dyn_stop_gap))
+        return min(v, self.speed_wide)
+
+    def _all_obstacle_points(self) -> np.ndarray | None:
+        """感知障碍 + 手动障碍合并后的点集。"""
+        parts = [p for p in (self._dynamic_points, self._manual_points)
+                 if p is not None and len(p)]
+        if not parts:
+            return None
+        return parts[0] if len(parts) == 1 else np.vstack(parts)
+
     def clear_obstacles(self) -> None:
         """清空动态障碍。"""
         self._dynamic_points = None
+        self._manual_points = None
+        self._manual_centers.clear()
         self._scan_dirty = False
 
     @property
@@ -417,18 +871,20 @@ class Navigation:
     def _planning_cost(self) -> np.ndarray:
         """静态代价图 + 动态障碍（只膨胀到 inscribed_radius，避免双重膨胀）。"""
         cost = self._static_cost.copy()
-        if self._dynamic_points is None or len(self._dynamic_points) == 0:
+        pts = self._all_obstacle_points()
+        if pts is None:
             return cost
 
         spec = self.costmap.spec
         res = spec.resolution
         height, width = cost.shape
-        radius = self._inscribed_cells + max(
-            0, int(round(self.obstacle_clearance / res)))
+        # 膨胀半径直接由 dynamic_inflate_radius 决定（不再拆成
+        # inscribed + clearance，那样两个字段各改一半很容易算错）。
+        radius = max(1, int(round(self.dynamic_inflate_radius / res)))
 
         # 世界坐标 → 栅格索引
-        i = np.round((self._dynamic_points[:, 0] - spec.origin_x) / res).astype(np.int64)
-        j = np.round((self._dynamic_points[:, 1] - spec.origin_y) / res).astype(np.int64)
+        i = np.round((pts[:, 0] - spec.origin_x) / res).astype(np.int64)
+        j = np.round((pts[:, 1] - spec.origin_y) / res).astype(np.int64)
         inside = (i >= 0) & (i < width) & (j >= 0) & (j < height)
         if not inside.any():
             return cost
@@ -455,7 +911,8 @@ class Navigation:
         不能用「看路径后半段」这种近似 —— 障碍挂在 1/3 处时会漏掉。
         正确做法是把车投影到路径上取弧长 s0，只看 s >= s0 的那部分。
         """
-        if self._dynamic_points is None or len(self._dynamic_points) == 0:
+        pts = self._all_obstacle_points()
+        if pts is None:
             return False
 
         end = self.mpc.path_planner
@@ -472,8 +929,25 @@ class Navigation:
         if len(path) == 0:
             return False
 
-        threshold = self._inscribed_cells * self.costmap.spec.resolution * 1.5
-        for p in self._dynamic_points:
+        # ★ 阈值必须**略小于 A* 自己保证的间隔**，否则永远判"挡路"。
+        #
+        # _dynamic_points 是障碍**边缘**的圆周采样点（半径 = 障碍半径），
+        # 所以"采样点到路径的最短距离" = "障碍边缘到路径的间隙"，
+        # 注意它**没有方向性**：正前方和侧方一样算。
+        #
+        # _planning_cost() 里动态障碍的膨胀半径 = dynamic_inflate_radius
+        # （默认 1.20 m），即 A* 规划出来的路径，离每个障碍边缘至少那么远。
+        #
+        # 判定阈值 block_threshold 必须**小于**膨胀半径，否则 A* 再怎么绕
+        # 都够不到阈值，于是每次判"挡路"、每 0.25 s 重规划一次 →
+        # 路径无限变化 → 车在摆。
+        #
+        # 当前组合（从障碍中心算）：
+        #     膨胀 1.20 → 不可通行边界 1.66 m
+        #     阈值 0.90 → 触发重规划   1.36 m
+        #   两者差 0.30 m，留了充足的栅格量化（5 cm/格）和抖动余量。
+        threshold = self.block_threshold
+        for p in pts:
             d = np.hypot(path[:, 0] - p[0], path[:, 1] - p[1]).min()
             if d < threshold:
                 return True
@@ -517,5 +991,18 @@ class Navigation:
 
     @property
     def path(self) -> np.ndarray | None:
-        """最近一次的规划路径 (N, 2)，供可视化用。"""
+        """最近一次的规划路径 (N, 2)，供可视化用（平滑后）。"""
         return self._path
+
+    @property
+    def path_version(self) -> int:
+        """路径版本号：每次 set_goal（含重规划）都会 +1。
+
+        外部可视化节点轮询它判断「路径是否变了」，变了就重发 /plan。
+        """
+        return self._path_version
+
+    @property
+    def raw_path(self) -> np.ndarray | None:
+        """平滑前的 A* 栅格路径，和 ``path`` 叠在一起就能看出平滑做了什么。"""
+        return self._raw_path

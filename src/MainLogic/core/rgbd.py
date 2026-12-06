@@ -1,14 +1,16 @@
-""" RGB-D 只读适配层。
+"""RGB-D 候选只读适配与视觉开关客户端。
 
 视觉节点负责相机、YOLO、深度和平面拟合，主逻辑只消费它发布的最新候选：
 ``/rgbd_side/candidates``，类型 ``vision_interfaces/msg/RgbdCandidateArray``
 
 这里不初始化 ROS、不创建 executor、不做 TF 和抓取决策。ROS 回调只更新
-线程安全缓存，业务协程调用 :meth:`RgbdAdapter.snapshot` 读取不可变快照
-候选超过 ``max_age_s`` 后自动清空，避免业务读到过期的可见面位置
+线程安全缓存；业务协程通过 :meth:`RgbdAdapter.snapshot` 读取不可变快照，
+通过 :meth:`RgbdAdapter.enable` / :meth:`RgbdAdapter.disable` 控制视觉计算。
+候选超过 ``max_age_s`` 后自动清空，避免业务读到过期的可见面位置。
 """
 
 from dataclasses import dataclass
+import asyncio
 import math
 import threading
 import time
@@ -16,6 +18,8 @@ import time
 # 与 vision_depth 的发布话题、QoS 和本地有效期保持一致
 DEFAULT_TOPIC = '/rgbd_side/candidates'
 DEFAULT_MAX_AGE_S = 0.5
+DEFAULT_CONTROL_SERVICE = '/rgbd_side/set_enabled'
+DEFAULT_SERVICE_TIMEOUT_S = 2.0
 
 
 @dataclass(frozen=True)
@@ -34,7 +38,7 @@ class RgbdCandidate:
 class RgbdSnapshot:
     """只读整帧快照；stamp_ns 为采集时间，age_s 仅为本地接收后年龄
 
-    status 为 waiting / active / empty / stale / invalid / closed
+    status 为 waiting / active / empty / stale / invalid / disabled / closed
     只有 active 有候选；其余状态的 candidates 均为空元组
     """
 
@@ -158,6 +162,20 @@ class RgbdState:
         with self._lock:
             return self._invalid_candidates
 
+    def clear(self, status='waiting'):
+        """清空当前帧但保持适配器可继续接收。
+
+        用于 enable/disable 切换：开启时不能沿用关闭期间的旧目标，
+        关闭时也要立即撤销最后一份候选。closed 状态不会被 clear 覆盖。
+        """
+        with self._lock:
+            if self._status == 'closed':
+                return
+            self._stamp, self._frame = 0, ''
+            self._candidates = ()
+            self._received = None
+            self._status = status
+
     def close(self):
         """撤销全部候选并拒绝后续更新；重复调用无副作用。"""
         with self._lock:
@@ -172,19 +190,43 @@ class RgbdAdapter:
         adapter = RgbdAdapter(RosBridgeNodeInstance)
         snapshot = adapter.snapshot()
         ...
+        await adapter.enable()
+        ...
+        await adapter.disable()
         adapter.close()
 
-    导入本模块不要求启动 ROS；构造适配器时才导入消息类型
+    导入本模块不要求启动 ROS；构造适配器时才导入消息类型和 service 类型。
     """
 
-    def __init__(self, node, topic=DEFAULT_TOPIC, max_age_s=DEFAULT_MAX_AGE_S):
-        """以可靠、易失、深度 1 建订阅；topic 和有效期可按集成需求传入"""
+    def __init__(self, node, topic=DEFAULT_TOPIC, max_age_s=DEFAULT_MAX_AGE_S,
+                 control_service=DEFAULT_CONTROL_SERVICE,
+                 service_timeout_s=DEFAULT_SERVICE_TIMEOUT_S):
+        """建立候选订阅和视觉开关 service client。
+
+        control_service=None 时只保留旧的只读订阅行为；
+        service_timeout_s 只约束 enable/disable 的异步等待。
+        """
         from rclpy.qos import (DurabilityPolicy, HistoryPolicy, QoSProfile,
                                ReliabilityPolicy)
+        from std_srvs.srv import SetBool
         from vision_interfaces.msg import RgbdCandidateArray
+
+        if not math.isfinite(service_timeout_s) or service_timeout_s <= 0:
+            raise ValueError(
+                f'service_timeout_s={service_timeout_s!r}; expected a finite positive number')
 
         self._node = node
         self._state = RgbdState(max_age_s)
+        self._enabled = None  # None=尚未调用过开关，True/False=已知状态
+        self._enabled_lock = threading.Lock()
+        self._service_timeout_s = float(service_timeout_s)
+        self._control_service = control_service or None
+        self._service_type = SetBool
+        self._control_client = (
+            node.create_client(SetBool, control_service)
+            if self._control_service else None
+        )
+
         qos = QoSProfile(
             history=HistoryPolicy.KEEP_LAST,
             depth=1,
@@ -195,14 +237,109 @@ class RgbdAdapter:
             RgbdCandidateArray, topic, self._receive, qos)
 
     def _receive(self, msg):
-        """ROS 线程只更新快照；坏候选计数并告警，不执行模型或动作"""
+        """ROS 线程只更新快照；关闭后忽略视觉侧迟到的旧帧。"""
+        with self._enabled_lock:
+            enabled = self._enabled
+        if enabled is False:
+            return
+
         invalid = self._state.update(msg)
         if invalid:
             self._node.get_logger().warning(f'RGBD: ignored {invalid} invalid candidates')
 
     def snapshot(self):
-        """供业务线程读取当前快照；空数组、过期、关闭时候选均为空"""
-        return self._state.snapshot()
+        """供业务线程读取当前快照；关闭本地开关后不返回旧候选。"""
+        snapshot = self._state.snapshot()
+        if snapshot.status == 'closed':
+            return snapshot
+
+        with self._enabled_lock:
+            enabled = self._enabled
+        if enabled is False:
+            return RgbdSnapshot(0, '', (), None, 'disabled')
+        return snapshot
+
+    @property
+    def enabled(self):
+        """返回本地已知开关状态；None 表示尚未调用过 enable/disable。"""
+        with self._enabled_lock:
+            return self._enabled
+
+    async def set_enabled(self, enabled: bool, timeout_s=None) -> bool:
+        """异步调用视觉开关 service；成功返回 True。
+
+        使用 call_async + asyncio 轮询，不调用 spin_until_future_complete，
+        不在 ROS executor 线程里同步等待。service 响应由主逻辑 executor 处理。
+        """
+        client = self._control_client
+        if client is None:
+            self._node.get_logger().warning(
+                'RGBD: control service disabled (control_service=None)')
+            return False
+
+        timeout = self._service_timeout_s if timeout_s is None else float(timeout_s)
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError(f'timeout_s={timeout!r}; expected a finite positive number')
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+
+        # 服务发现本身也是异步等待；不阻塞 executor。
+        while not client.service_is_ready():
+            if loop.time() >= deadline:
+                self._node.get_logger().warning(
+                    f'RGBD: service {self._control_service!r} not ready')
+                return False
+            await asyncio.sleep(0.02)
+
+        request = self._service_type.Request()
+        request.data = bool(enabled)
+        future = client.call_async(request)
+
+        while not future.done():
+            if loop.time() >= deadline:
+                future.cancel()
+                self._node.get_logger().warning(
+                    f'RGBD: service {self._control_service!r} '
+                    f'enable={enabled} timed out')
+                return False
+            await asyncio.sleep(0.01)
+
+        try:
+            response = future.result()
+        except Exception as exc:
+            self._node.get_logger().error(
+                f'RGBD: service {self._control_service!r} failed: {exc!r}')
+            return False
+
+        if response is None or not response.success:
+            message = '' if response is None else str(response.message)
+            self._node.get_logger().warning(
+                f'RGBD: service {self._control_service!r} '
+                f'enable={enabled} rejected: {message}')
+            return False
+
+        # 先清本地旧帧，再发布/启用新状态，避免切换期间沿用旧候选。
+        if enabled:
+            self._state.clear('waiting')
+            with self._enabled_lock:
+                self._enabled = True
+        else:
+            with self._enabled_lock:
+                self._enabled = False
+            self._state.clear('disabled')
+
+        self._node.get_logger().info(
+            f'RGBD: enabled={bool(enabled)} via {self._control_service!r}')
+        return True
+
+    async def enable(self, timeout_s=None) -> bool:
+        """开启视觉图像计算。"""
+        return await self.set_enabled(True, timeout_s)
+
+    async def disable(self, timeout_s=None) -> bool:
+        """关闭视觉图像计算；本地快照立即撤销候选。"""
+        return await self.set_enabled(False, timeout_s)
 
     @property
     def invalid_candidates(self):
@@ -210,8 +347,13 @@ class RgbdAdapter:
         return self._state.invalid_candidates
 
     def close(self):
-        """撤销状态并移除订阅；不关闭主逻辑的 ROS 上下文"""
+        """撤销状态、移除订阅和 service client；不关闭主逻辑 ROS 上下文。"""
         self._state.close()
+        with self._enabled_lock:
+            self._enabled = False
         if self._subscription is not None:
             self._node.destroy_subscription(self._subscription)
             self._subscription = None
+        if self._control_client is not None:
+            self._node.destroy_client(self._control_client)
+            self._control_client = None

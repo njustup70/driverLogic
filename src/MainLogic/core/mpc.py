@@ -29,14 +29,14 @@ MAX_LINEAR_SPEED = 0.5
 # 自转角速度上限，与 mpc_lib 的 rotate_max 默认值保持一致。
 MAX_ANGULAR_SPEED = 1.2
 # MPC 控制周期值
-DEFAULT_MPC_DT = 0.05
+DEFAULT_MPC_DT = 0.01
 
 # 需要持续输出控制的阶段；IDLE / ARRIVED 视为已停止。
 _FOLLOWING_PHASES = frozenset((TRACK, ALIGN))
 
 # mpc_lib 包目录：用它定位默认地图，避免依赖启动时的 CWD。
 _MPC_LIB_DIR = Path(_nav_pkg.__file__).resolve().parents[1]
-DEFAULT_MAP_YAML = _MPC_LIB_DIR / 'maps' / 'rc2027.yaml'
+DEFAULT_MAP_YAML = _MPC_LIB_DIR / 'maps' / 'debug_empty_10m.yaml' # 地图配置
 
 
 def resolve_map_yaml(path_like: str | os.PathLike[str]) -> str:
@@ -197,22 +197,39 @@ async def mpc_loop(send_to_mcu: bool = False):
         return
 
     dt = follower.dt
+    period = max(float(dt), 1e-3)
+    loop = asyncio.get_running_loop()
+    next_tick = loop.time()
 
     def _stop_frame():
         if send_to_mcu and ros_bridge is not None:
             ros_bridge.writeBytes(zero_frame)
 
+    async def _wait_next_tick():
+        """固定周期补偿：把 update/发布的耗时算进等待时间。"""
+        nonlocal next_tick
+        now = loop.time()
+        delay = next_tick - now
+        if delay > 0:
+            await asyncio.sleep(delay)
+        else:
+            # 如果已经落后超过一个周期，直接重新对齐，避免补帧突发。
+            if -delay > period:
+                next_tick = now
+            await asyncio.sleep(0)
+
     try:
         while True:
+            next_tick += period
             ros_bridge = ros_bridge_module.RosBridgeNodeInstance
             if ros_bridge is None:
-                await asyncio.sleep(dt)
+                await _wait_next_tick()
                 continue
 
             # TF 链没注册时 baseLinkOdom 还是 (0,0,0)，规划会从地图中心起步
             if not getattr(TFManagerInstance, '_tf_chain_registered', False):
                 _stop_frame()
-                await asyncio.sleep(dt)
+                await _wait_next_tick()
                 continue
 
             try:
@@ -222,12 +239,12 @@ async def mpc_loop(send_to_mcu: bool = False):
                 print(f"[MPC] step failed: {exc!r}; stop")
                 follower.cancel()
                 _stop_frame()
-                await asyncio.sleep(dt)
+                await _wait_next_tick()
                 continue
 
             if not follower.is_following or u is None:
                 _stop_frame()
-                await asyncio.sleep(dt)
+                await _wait_next_tick()
                 continue
 
             u = limit_control(u)
@@ -246,7 +263,7 @@ async def mpc_loop(send_to_mcu: bool = False):
                     serial_cmd_prefix
                     + turn_to_bytes([float(u[0]), float(u[1]), float(u[2])])
                 )
-            await asyncio.sleep(dt)
+            await _wait_next_tick()
 
     finally:
         # 任务被取消 / 进程退出时，尽量补一帧 0 速，避免 MCU 保持最后速度。
